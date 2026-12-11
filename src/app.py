@@ -1916,7 +1916,8 @@ def main():
         return
     # 命令行小工具（--list / --now / --help）直接给引擎，不要进界面：
     # 进了界面就会顺带拉起守护进程、改写开机启动，测试/查询时不该有这些副作用
-    if any(a in sys.argv[1:] for a in ("--list", "--now", "--versions", "--help", "-h")):
+    if any(a in sys.argv[1:] for a in ("--list", "--now", "--versions",
+                                       "--version", "-v", "--help", "-h")):
         try:
             return sender._cli()
         except Exception as e:
