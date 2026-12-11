@@ -33,8 +33,7 @@ if os.environ.get("DY_HOME"):
 elif getattr(sys, "frozen", False):
     HERE = os.path.dirname(os.path.abspath(sys.executable))
 else:
-    # 源码运行：配置/日志/登录态放仓库根目录，行为与打包后的 exe 一致
-    HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    HERE = os.path.dirname(os.path.abspath(__file__))
 
 PROFILE = os.path.join(HERE, "dy_profile")
 SHOT_DIR = os.path.join(HERE, "dy_shots")
@@ -58,6 +57,9 @@ BASE_ARGS = [
     "--disable-component-update",
     "--disable-domain-reliability",
     "--disable-client-side-phishing-detection",
+    "--disk-cache-size=52428800",
+    "--media-cache-size=52428800",
+    "--aggressive-cache-discard",
     "--disable-background-networking",
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
@@ -239,8 +241,8 @@ JS_CONV_ROWS = """
 
 # ---------------------------------------------------------------- 版本信息
 # 版本号与变更记录只有这一份，app.py 直接引用，避免两处不一致
-VERSION = "2.5.23"
-BUILD_DATE = "2026-12-10"
+VERSION = "2.5.24"
+BUILD_DATE = "2026-12-11"
 _BUILTIN_CHANGELOG = [
     ("2.5.6", "2026-12-10", "会话列表最左加勾选列：点框就打勾，不用按 Ctrl；全选/清空一键"),
     ("2.5.5", "2026-12-10", "锁加心跳：卡死 4 分钟自动作废；「在忙」弹窗写明 pid/占用时长，可一键强制解锁"),

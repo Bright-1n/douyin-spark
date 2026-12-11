@@ -20,8 +20,6 @@ else:
     # 否则从源码里点「应用定时」会把任务写成 _src\_scheduled.bat，换个环境就找不到文件了。
     HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
-# 源码布局是 src/app.py + src/sender.py，先把脚本所在目录放进搜索路径
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w")
