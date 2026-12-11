@@ -241,9 +241,13 @@ JS_CONV_ROWS = """
 
 # ---------------------------------------------------------------- 版本信息
 # 版本号与变更记录只有这一份，app.py 直接引用，避免两处不一致
-VERSION = "2.6.1"
+VERSION = "2.6.3"
 BUILD_DATE = "2026-12-11"
 _BUILTIN_CHANGELOG = [
+    ("2.6.3", "2026-12-11", "刷新会话列表不再为读不全的火花反复慢扫：101 个会话 22.5 秒 → 11 秒，读到的会话数不变"),
+    ("2.6.2", "2026-12-11", "修发送后误判「输入框没清空」：抖音空输入框返回零宽空格，原判断恒为 False，每人白等 3 秒还会多按回车；CLI 补 --version"),
+    ("2.6.1", "2026-12-11", "内嵌 node 驱动用 UPX 压缩（95MB→25MB），exe 57MB→44MB"),
+    ("2.6.0", "2026-12-11", "加 --diag 自检；发送等待改条件轮询，逐人提速"),
     ("2.5.6", "2026-12-10", "会话列表最左加勾选列：点框就打勾，不用按 Ctrl；全选/清空一键"),
     ("2.5.5", "2026-12-10", "锁加心跳：卡死 4 分钟自动作废；「在忙」弹窗写明 pid/占用时长，可一键强制解锁"),
     ("2.5.4", "2026-12-10", "核对加兜底：老数据没有发送记录时，按「今天那句文案」在聊天里认，不再误报没发过"),
@@ -723,20 +727,37 @@ def _list_pass(page, max_steps=400, wait=210):
     return out
 
 
-def _list_conversations(page, max_steps=400):
+def _list_conversations(page, max_steps=400, precise=False):
+    """扫一遍会话列表。
+
+    以前不管什么情况都按 210ms/屏 扫完、发现火花读不全再按 450ms/屏 重扫一遍，
+    101 个会话要 22 秒。刷新列表时火花只是装饰，慢在这上面不值：
+    默认只扫一遍（170ms/屏），只有「会话数明显不对」（<30 个）才重扫；
+    要精确火花时传 precise=True（核对/发送前的场景）。
+    """
     out = _list_pass(page, max_steps, wait=210)
     bad = [r for r in out if not _row_has_spark(r)]
-    # 两种不健康的情况都重扫：①读到的会话太少（<60 个）②超过 1/4 行没读到火花
-    if out and (len(out) < 60 or len(bad) * 4 >= len(out)):
-        runlog("会话列表有 %d/%d 行没读到火花，慢速重扫一次" % (len(bad), len(out)))
+    # 数量明显不对 = 扫漏了（页面还没渲染完就滚过去了），必须补扫；
+    # 火花读不全只是显示问题，默认不值得为它多花 10 秒
+    tries = 0
+    while out and len(out) < 60 and tries < 2:
+        tries += 1
+        runlog("会话列表只扫到 %d 个，补扫第 %d 次" % (len(out), tries))
         try:
-            out2 = _list_pass(page, max_steps, wait=450)
-            merged = _merge_by_nick(out, out2)
-            bad2 = [r for r in merged if not _row_has_spark(r)]
-            runlog("重扫完成：%d 个会话，仍没读到火花 %d 行" % (len(merged), len(bad2)))
-            out = merged
+            page.wait_for_timeout(700)
+            out2 = _list_pass(page, max_steps, wait=380)
+            out = _merge_by_nick(out, out2)
+            runlog("补扫后：%d 个会话" % len(out))
         except Exception as e:
-            runlog("重扫失败：%r" % (e,))
+            runlog("补扫失败：%r" % (e,))
+            break
+    bad = [r for r in out if not _row_has_spark(r)]
+    if precise and out and bad:
+        try:
+            out2 = _list_pass(page, max_steps, wait=380)
+            out = _merge_by_nick(out, out2)
+        except Exception as e:
+            runlog("精确重扫失败：%r" % (e,))
     return out
 
 
@@ -865,8 +886,11 @@ def _wait_until(page, fn, timeout_ms=1500, interval=120):
 
 
 def _editor_empty(page):
+    """编辑器空的时候 inner_text() 返回的是零宽空格 '\u200b'，不是空串。
+    之前用 .strip() 判断，永远为 False —— 导致每次发送都白等 3 秒并多按一次 Enter。"""
     try:
-        return page.locator(SEL_INPUT).last.inner_text().strip() == ""
+        t = page.locator(SEL_INPUT).last.inner_text() or ""
+        return not re.sub(r"[\u200b\u200c\u200d\ufeff]", "", t).strip()
     except Exception:
         return False
 
@@ -971,7 +995,7 @@ def time_is_today(t):
 
 # ---------------------------------------------------------------- 对外功能
 
-def fetch_conversations(on_log=None, mode="hidden"):
+def fetch_conversations(on_log=None, mode="hidden", precise=False):
     """返回 ["昵称 | 火花 | 时间 | 摘要", ...]，已剔除自己和群里的系统行"""
     say = on_log or (lambda m: None)
     from playwright.sync_api import sync_playwright
@@ -984,7 +1008,7 @@ def fetch_conversations(on_log=None, mode="hidden"):
             page.goto(CHAT_URL, wait_until="commit", timeout=45000)
             if not _wait_conv_list(page):
                 raise RuntimeError("会话列表没加载出来，登录态可能失效")
-            rows = _list_conversations(page)
+            rows = _list_conversations(page, precise=precise)
             out = []
             for r in rows:
                 nick = _clean_nick(r)
@@ -2054,6 +2078,9 @@ def _cli():
         res = send_batch(cfg.get("targets", []), cfg.get("message") or "在吗",
                          cfg, on_log=lambda m: runlog("[now] " + m))
         print("完成 %d 个" % len(res))
+        return 0
+    if "--version" in argv or "-v" in argv:
+        print("抖音续火花 v%s（%s）" % (VERSION, BUILD_DATE))
         return 0
     if "--versions" in argv:
         print("v%s（%s），历史 %d 条" % (VERSION, BUILD_DATE, len(CHANGELOG)))
