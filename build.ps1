@@ -1,4 +1,4 @@
-<#
+﻿<#
   一键打包：把 src\app.py 打成一个单文件 exe，产物在 dist\抖音续火花.exe
   用法：  .\build.ps1
   如果 PowerShell 拒绝执行脚本：  powershell -ExecutionPolicy Bypass -File .\build.ps1
@@ -40,7 +40,7 @@ Write-Host "[2/4] 清理旧产物 ..."
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$PSScriptRoot\build", "$PSScriptRoot\dist", "$PSScriptRoot\抖音续火花.spec"
 
 Write-Host "[3/4] 开始打包（约 2~4 分钟）..."
-$args = @(
+$pyArgs = @(
     "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
     "--name", "抖音续火花",
     "--collect-all", "playwright",
@@ -48,7 +48,7 @@ $args = @(
     "--workpath", "$PSScriptRoot\build",
     "--specpath", $PSScriptRoot
 ) + $add + @("$PSScriptRoot\src\app.py")
-& $py @args
+& $py @pyArgs
 if ($LASTEXITCODE -ne 0) { throw "打包失败，看上面的输出" }
 
 Write-Host "[4/4] 完成："
