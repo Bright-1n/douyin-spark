@@ -18,13 +18,18 @@ Windows 桌面小工具：每天到点，用本机浏览器自动给抖音里的
 
 | 文件 | 说明 |
 |---|---|
-| `douyin-spark-v2.5.23-win64.exe` | 单文件，约 57 MB，双击即用；不写注册表、不装服务（下载后可改名成 `抖音续火花.exe`） |
+| `douyin-spark-v2.6.3-win64.exe` | 单文件，约 42 MB，双击即用；不写注册表、不装服务（下载后可改名成 `抖音续火花.exe`） |
 | `SHA256SUMS.txt` | SHA-256 校验值，下完可对一下 |
 
-> 直链：https://github.com/Bright-1n/douyin-spark/releases/download/v2.5.23/douyin-spark-v2.5.23-win64.exe
+> 直链：https://github.com/Bright-1n/douyin-spark/releases/download/v2.6.3/douyin-spark-v2.6.3-win64.exe
 
 第一次运行 Windows 可能弹 SmartScreen（无数字签名的常规提醒）：点「更多信息」→「仍要运行」。
 杀软也可能对 PyInstaller 单文件报毒，属于误报；介意就直接跑源码。
+
+## 好用就给个 Star
+
+这个工具没有广告、没有收费、没有后台服务器，代码全部在这。如果它帮你保住了几个火花，
+点右上角的 **Star** 就是最实在的支持——也能让更多被「火花要断了」折磨的人搜到它。
 
 ## 它做什么
 
