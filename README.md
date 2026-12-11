@@ -1,9 +1,30 @@
 # 抖音续火花
 
+[![release](https://img.shields.io/github/v/release/Bright-1n/douyin-spark?label=release&color=2f6feb)](https://github.com/Bright-1n/douyin-spark/releases/latest)
+[![license](https://img.shields.io/badge/license-MIT-3da639)](LICENSE)
+[![platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078d4)](#环境要求)
+[![python](https://img.shields.io/badge/python-3.10%2B-3776ab)](requirements.txt)
+
 Windows 桌面小工具：每天到点，用本机浏览器自动给抖音里的好友发一句话，把「火花」续上。
 不用第三方接口，全部动作都在你自己的浏览器里完成——扫码登录一次，之后它自己跑。
 
 ![界面](docs/screenshot.png)
+
+## 下载
+
+不想装 Python 的话，直接下打包好的单文件 exe：
+
+**[→ 下载最新版](https://github.com/Bright-1n/douyin-spark/releases/latest)**
+
+| 文件 | 说明 |
+|---|---|
+| `douyin-spark-v2.5.23-win64.exe` | 单文件，约 57 MB，双击即用；不写注册表、不装服务（下载后可改名成 `抖音续火花.exe`） |
+| `SHA256SUMS.txt` | SHA-256 校验值，下完可对一下 |
+
+> 直链：https://github.com/Bright-1n/douyin-spark/releases/download/v2.5.23/douyin-spark-v2.5.23-win64.exe
+
+第一次运行 Windows 可能弹 SmartScreen（无数字签名的常规提醒）：点「更多信息」→「仍要运行」。
+杀软也可能对 PyInstaller 单文件报毒，属于误报；介意就直接跑源码。
 
 ## 它做什么
 
@@ -105,9 +126,29 @@ PyInstaller 单文件打包的常见误报，加信任即可；也可以直接�
 **能不能多开 / 多账号**
 不建议。程序有单实例锁，`dy_profile\` 也是按机器一份登录态。
 
+**提示「没读到会话」/ 名单是空的**
+点「刷新会话列表」重试；还不行说明页面没渲染完或登录态掉了，扫码重登。
+
+**提示「已有另一个任务在跑」**
+同一台机器只允许一个实例：检查任务管理器里是否还有 `抖音续火花.exe` 没退干净，关掉再开。
+
 ## 版本历史
 
 见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **2.5.23**。
+
+## 许可证
+
+[MIT](LICENSE)：可自由使用、修改、再分发，保留版权声明即可。
+
+## English
+
+**Douyin Spark Keeper** — a small Windows desktop tool that sends one message a day to a list of Douyin friends, keeping the daily "spark" streak alive.
+
+- Drives your own Edge/Chrome through Playwright with a persistent profile — no third-party API, no server, no credential upload.
+- Features: daily schedule, friend picker built from your chat list, message pool, once-per-person-per-day guarantee, retry with backoff, login-expiry alert, catch-up when the machine was off.
+- A send only counts as successful after the new message id is re-read from the DOM.
+- UI is Tkinter (Chinese). Build a single-file exe with `powershell -ExecutionPolicy Bypass -File .\build.ps1`.
+- MIT licensed. Use it on your own account; keep the send interval humane.
 
 ## 声明
 
