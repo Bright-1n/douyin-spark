@@ -1697,15 +1697,15 @@ class App:
                                     state="readonly", values=sender.HOUR_KEYS)
         self.cb_hour.pack(side="left")
         self.cb_hour.bind("<<ComboboxSelected>>", self._hour_switch)
-        self.btn_hour_try = ttk.Button(f_hour, text="试发一句", width=9,
+        self.btn_hour_try = ttk.Button(f_hour, text="试发", width=6,
                                        command=self._hour_try)
         self.btn_hour_try.pack(side="right")
-        self.btn_hour_rand = ttk.Button(f_hour, text="随机加一条", width=11,
+        self.btn_hour_rand = ttk.Button(f_hour, text="随机+1", width=8,
                                         command=self._hour_add_random)
-        self.btn_hour_rand.pack(side="right", padx=(0, 6))
-        self.btn_hour_reset = ttk.Button(f_hour, text="恢复默认", width=9,
+        self.btn_hour_rand.pack(side="right", padx=(0, 4))
+        self.btn_hour_reset = ttk.Button(f_hour, text="恢复", width=6,
                                          command=self._hour_reset)
-        self.btn_hour_reset.pack(side="right", padx=(0, 6))
+        self.btn_hour_reset.pack(side="right", padx=(0, 4))
 
         self.lbl_hour = ttk.Label(tsec, text="", font=FONT_S, foreground="#2f6feb")
         self.lbl_hour.pack(anchor="w", pady=(0, 4))
@@ -2129,7 +2129,20 @@ class App:
         if not targets:
             messagebox.showwarning("名单为空", "先把要续的人加到右边名单里")
             return
-        msg = self.var_msg.get().strip()
+        _typed = self.var_msg.get().strip()
+        _saved = str(self.cfg.get("message") or "").strip()
+        _picker = None
+        if _typed and _typed != _saved:
+            msg = _typed
+            _src_note = "你刚在输入框改的这句（还没点保存，先按它发）"
+        else:
+            msg = sender.pick_message(self.cfg)
+            if self.cfg.get("msg_hourly") or self.cfg.get("msg_pool_on"):
+                _picker = lambda: sender.pick_message(self.cfg)
+                _src_note = "按设置逐人挑：%s" % (
+                    "按时段" if self.cfg.get("msg_hourly") else "文案池随机")
+            else:
+                _src_note = "默认文案"
         if not msg:
             messagebox.showwarning("内容为空", "发送内容不能为空")
             return
@@ -2150,7 +2163,11 @@ class App:
                 return
         if not messagebox.askyesno(
                 "确认发送",
-                f"将给 {len(targets)} 个对象发送：\n\n「{msg}」\n\n{preview}\n\n确定现在发？"):
+                f"将给 {len(targets)} 个对象发送：\n\n来源：{_src_note}\n"
+                f"第一句：「{msg}」\n"
+                + ("每人各自挑一条，%d 个人不一定一样\n\n" % len(targets) if _picker
+                   else "%d 个人都是这一句\n\n" % len(targets))
+                + f"{preview}\n\n确定现在发？"):
             self._log("已取消")
             return
 
@@ -2174,7 +2191,7 @@ class App:
             try:
                 res = sender.send_batch(
                     targets, msg, self.cfg,
-                    on_log=_plog,
+                    on_log=_plog, msg_picker=_picker,
                     on_progress=lambda d, t, n: _plog("进度 %d/%d  %s" % (d, t, n)))
             finally:
                 sender.release_lock()

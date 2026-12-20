@@ -243,7 +243,7 @@ JS_CONV_ROWS = """
 
 # ---------------------------------------------------------------- 版本信息
 # 版本号与变更记录只有这一份，app.py 直接引用，避免两处不一致
-VERSION = "2.7.2"
+VERSION = "2.7.3"
 BUILD_DATE = "2026-12-20"
 _BUILTIN_CHANGELOG = [
     ("2.6.3", "2026-12-11", "刷新会话列表不再为读不全的火花反复慢扫：101 个会话 22.5 秒 → 11 秒，读到的会话数不变"),
@@ -668,6 +668,25 @@ def random_message(rng=None):
 HOUR_KEYS = ["早", "上午", "午", "下午", "晚", "深夜"]
 
 
+_RECENT_MSG = []          # 最近用过的句子，避免连着两个人收到同一句
+_RECENT_CAP = 6
+
+
+def _pick_no_repeat(pool, cap=None):
+    """从池子里挑一条，尽量避开最近用过的；池子比 cap 小就整池轮"""
+    pool = [str(x).strip() for x in (pool or []) if str(x).strip()]
+    if not pool:
+        return ""
+    cap = cap or _RECENT_CAP
+    used = _RECENT_MSG[-cap:]
+    left = [x for x in pool if x not in used] or pool
+    m = random.choice(left)
+    _RECENT_MSG.append(m)
+    if len(_RECENT_MSG) > 200:
+        del _RECENT_MSG[:100]
+    return m
+
+
 def hour_pool(cfg, key):
     """某个时段的文案池：优先用用户编辑过的，没配就用内置那 12 句"""
     m = (cfg.get("hour_msgs") or {}).get(key) or []
@@ -677,8 +696,9 @@ def hour_pool(cfg, key):
 
 def hourly_message(ts=None, cfg=None, rng=None):
     """分时段文案：按当前钟点从那一段里抽一句，和随机文案互不干扰"""
-    r = rng or random
-    return r.choice(hour_pool(cfg or {}, _hour_key(ts)))
+    if rng is not None:
+        return rng.choice(hour_pool(cfg or {}, _hour_key(ts)))
+    return _pick_no_repeat(hour_pool(cfg or {}, _hour_key(ts)))
 
 
 def pick_message(cfg):
@@ -687,7 +707,7 @@ def pick_message(cfg):
         return hourly_message(cfg=cfg)
     pool = [str(m).strip() for m in (cfg.get("msg_pool") or []) if str(m).strip()]
     if cfg.get("msg_pool_on") and pool:
-        return random.choice(pool)
+        return _pick_no_repeat(pool)
     return (cfg.get("message") or "在吗").strip() or "在吗"
 
 
@@ -1182,7 +1202,8 @@ def fetch_conversations(on_log=None, mode="hidden", precise=False):
 
 
 def send_batch(targets, message, cfg=None,
-               on_log=None, on_progress=None, mode="hidden"):
+               on_log=None, on_progress=None, mode="hidden",
+               msg_picker=None):
     """逐个发送。返回 [(昵称, 成功?, 说明)]"""
     from playwright.sync_api import sync_playwright
     cfg = cfg or load_config()
@@ -1217,9 +1238,10 @@ def send_batch(targets, message, cfg=None,
                         results.append((name, False, "找不到会话"))
                         prog(idx, total, name)
                         continue
+                    _m = (msg_picker() if msg_picker else message) or message
                     before_ids = set(_msg_ids(page))
-                    _send_one(page, message)
-                    ok = _verify_sent(page, message, before_ids=before_ids)
+                    _send_one(page, _m)
+                    ok = _verify_sent(page, _m, before_ids=before_ids)
                     new_ids = []
                     if ok:
                         try:
@@ -1245,8 +1267,8 @@ def send_batch(targets, message, cfg=None,
                             _c["last_run"] = _t
                             _c["last_progress"] = "%s %d/%d %s" % (
                                 time.strftime("%Y-%m-%d %H:%M"), idx, total, name)
-                            _log_send(_c, name, (new_ids[-1] if new_ids else ""), message)
-                            _c["last_msg_today"] = message
+                            _log_send(_c, name, (new_ids[-1] if new_ids else ""), _m)
+                            _c["last_msg_today"] = _m
                             _c["last_msg_date"] = today_str()
                             save_config(_c)
                             runlog("progress %d/%d %s" % (idx, total, name))
@@ -2175,14 +2197,19 @@ def _do_scheduled_locked(cfg):
         runlog("scheduled: 今天都发过了（%d 人已发），或名单为空" % len(_done))
         return 0
     msg = pick_message(cfg)
+    _pick = None
+    if cfg.get("msg_hourly") or cfg.get("msg_pool_on"):
+        _pick = lambda: pick_message(cfg)
     # 把「为什么只发这几个人」写清楚：今天已发 26、本轮只补 1 —— 否则用户会以为程序卡住了
-    runlog("scheduled 本次文案：" + msg[:40])
+    runlog("scheduled 本次文案：" + msg[:40]
+           + ("（逐人从时段/文案池里挑，每人可能不同）" if _pick else ""))
     runlog("scheduled 名单 %d 人，今天已发 %d 人，本轮待发 %d 人：%s"
            % (len(_all), len(_done), len(targets), "、".join(targets[:8]) + ("…" if len(targets) > 8 else "")))
 
     left = targets
 
-    res = send_batch(left, msg, cfg, on_log=runlog, mode="hidden")
+    res = send_batch(left, msg, cfg, on_log=runlog, mode="hidden",
+                     msg_picker=_pick)
     ok = sum(1 for _, o, _ in res if o)
     runlog("scheduled 完成：成功 %d / %d（今天累计已发 %d / 名单 %d）"
            % (ok, len(res), len(_done) + ok, len(_all) or len(_done) + ok))
@@ -2246,8 +2273,11 @@ def _cli():
         return 0
     if "--now" in argv:
         cfg = load_config()
-        res = send_batch(cfg.get("targets", []), cfg.get("message") or "在吗",
-                         cfg, on_log=lambda m: runlog("[now] " + m))
+        _p = (lambda: pick_message(cfg)) if (cfg.get("msg_hourly")
+                                            or cfg.get("msg_pool_on")) else None
+        res = send_batch(cfg.get("targets", []), pick_message(cfg),
+                         cfg, on_log=lambda m: runlog("[now] " + m),
+                         msg_picker=_p)
         print("完成 %d 个" % len(res))
         return 0
     if "--version" in argv or "-v" in argv:
