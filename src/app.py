@@ -144,6 +144,7 @@ class App:
         self._shown = []
         self.busy = False
         self._alerted = False
+        self._pending_ui = []
 
         self._style()
         self._build()
@@ -151,11 +152,21 @@ class App:
         self._fill_all(quiet=True)
 
         root.update_idletasks()
-        _sw, _sh = int(root.winfo_screenwidth()), int(root.winfo_screenheight())
+        # DPI 陷阱：打包后进程是 DPI-aware，winfo_screenwidth() 返回物理像素（2560x1600），
+        # 但 geometry 用的是逻辑像素（1707x1067）。不除缩放比就会开出比屏幕还高的窗口，
+        # 150% 缩放的机器上底部按钮直接被切掉看不见。
+        try:
+            _dpi = float(root.winfo_fpixels("1i")) or 96.0
+        except Exception:
+            _dpi = 96.0
+        _scale = max(1.0, _dpi / 96.0)
+        _sw = int(round(root.winfo_screenwidth() / _scale))
+        _sh = int(round(root.winfo_screenheight() / _scale))
         # 不按内容硬撑：初始占屏幕 66%，再夹到合理区间。
         # 分辨率/缩放不同的机器上都不会开出窗口外，也不会小到放不下右栏。
-        _w = min(max(960, int(_sw * 0.66)), _sw - 60)
-        _h = min(max(660, int(_sh * 0.74)), _sh - 100)
+        # 窗口宽度至少装得下内容（右栏有三列，req 宽度比 66% 屏宽大），否则名单会被挤成一条缝
+        _w = min(max(960, int(_sw * 0.66), root.winfo_reqwidth() + 36), _sw - 60)
+        _h = min(max(720, int(_sh * 0.86), 930), _sh - 80)
         _need_h = root.winfo_reqheight() + 28
         if _need_h > _h:
             _h = min(_need_h, _sh - 60)
@@ -168,12 +179,14 @@ class App:
         root.geometry("%dx%d+%d+%d" % (_w, _h, _x, _y))
         root.minsize(min(920, _w), min(620, _h))
         try:
-            sender.runlog("ui: screen=%dx%d req=%dx%d -> win=%dx%d"
-                          % (_sw, _sh, root.winfo_reqwidth(), root.winfo_reqheight(), _w, _h))
+            sender.runlog("ui: screen=%dx%d(logical, dpi=%.0f x%.2f) req=%dx%d -> win=%dx%d"
+                          % (_sw, _sh, _dpi, _scale, root.winfo_reqwidth(),
+                             root.winfo_reqheight(), _w, _h))
         except Exception:
             pass
         root.after(300, self.check_login)
         self._log("就绪。先点「刷新会话列表」；没登录过就点「扫码登录」。")
+        self.root.after(120, self._pump_ui)
 
     # ---------- 界面 ----------
     def _style(self):
@@ -297,6 +310,12 @@ class App:
         else:
             self.btn_settings = tk.Button(head_in, text="设置", **kw)
         self.btn_settings.pack(side="right")
+        self.btn_now_top = tk.Button(head_in, text="立即续一次", command=self.do_send_now,
+                                     bg=C_ACCENT, fg="#ffffff",
+                                     activebackground=C_ACCENT_HI,
+                                     activeforeground="#ffffff", relief="flat", bd=0,
+                                     padx=14, pady=5, cursor="hand2", font=FONT_B)
+        self.btn_now_top.pack(side="right", padx=(0, 10))
 
         # ================= 底部：操作条 + 状态条 =================
         bottom = tk.Frame(self.root, bg=C_BG)
@@ -474,14 +493,19 @@ class App:
         ccard.pack(fill="x")
         self.var_msg = tk.StringVar(value=self.cfg.get("message", ""))
         ttk.Entry(cinner, textvariable=self.var_msg, font=("Microsoft YaHei UI", 11)).pack(fill="x")
-        _lbl2 = tk.Label(cinner, text="所有人收到同一句。", bg=C_CARD, fg=C_SUB,
-                         font=FONT_S, anchor="w")
-        _lbl2.pack(fill="x", pady=(6, 0))
+        self.lbl_msg_hint = tk.Label(cinner, text="", bg=C_CARD, fg=C_SUB,
+                                     font=FONT_S, anchor="w", justify="left")
+        self.lbl_msg_hint.pack(fill="x", pady=(6, 0))
+        self.lbl_msg_hint.master.bind(
+            "<Configure>",
+            lambda e, _w=self.lbl_msg_hint: _w.configure(
+                wraplength=max(120, e.width - 30)), add="+")
+        self._refresh_msg_hint()
         cbt = tk.Frame(cinner, bg=C_CARD)
         cbt.pack(fill="x", pady=(8, 0))
         cbt.columnconfigure(0, weight=1)
         cbt.columnconfigure(1, weight=1)
-        ttk.Button(cbt, text="保存文案", command=self.save_all).grid(
+        ttk.Button(cbt, text="保存文案", command=self.save_msg).grid(
             row=0, column=0, sticky="ew", padx=(0, 5))
         self.btn_now = tk.Button(cbt, text="立即续一次", command=self.do_send_now,
                                  bg=C_ACCENT, fg="#ffffff", activebackground=C_ACCENT_HI,
@@ -541,7 +565,7 @@ class App:
                 self.lbl_msg.config(fg=_c[0], bg=_c[1])
             else:
                 self.lbl_msg.config(fg=C_STRIP_TXT, bg=C_STRIP)
-        self.root.after(0, _apply)
+        self._ui(0, _apply)
 
     def check_login(self):
         self.lbl_status.config(text="状态：正在检查登录…", foreground="#7f8c8d")
@@ -549,6 +573,10 @@ class App:
         def apply(ok, why):
             if ok:
                 self.lbl_status.config(text="状态：已登录（免扫码）", foreground="#1e8449")
+            elif ok is None:
+                # 浏览器被别的实例占着，不是登录失效——别吓人，也别弹框
+                self.lbl_status.config(text="状态：后台正在跑，这次没检测", foreground="#7f8c8d")
+                self._log("登录状态这次没检测：%s" % why)
             else:
                 self.lbl_status.config(text="状态：登录已失效，请扫码登录", foreground="#c0392b")
                 self._log("登录失效：" + why)
@@ -561,17 +589,27 @@ class App:
                         "点「扫码登录」重新扫一次就好，扫完名单和定时都还在。")
 
         def job():
+            # 后台守护/发送正在用浏览器（同一个 dy_profile 只能有一个实例），
+            # 这时候去开浏览器必然 exitCode=21，检测也没意义，直接跳过
+            try:
+                if sender.lock_held():
+                    self._ui(0, lambda: self.lbl_status.config(
+                        text="状态：后台守护运行中（登录状态由后台维护）", foreground="#7f8c8d"))
+                    self._ui(0, lambda: self._log("后台正在跑，登录状态这次不检测；要看详情点「看日志」。"))
+                    return
+            except Exception:
+                pass
             if not sender.has_login():
                 # 新机器第一次打开：没登录过不等于「失效」，别吓人也不用弹框
-                self.root.after(0, lambda: self.lbl_status.config(
+                self._ui(0, lambda: self.lbl_status.config(
                     text="状态：还没登录过，点「扫码登录」", foreground="#b9770e"))
-                self.root.after(0, lambda: self._log("还没扫码登录：先点「扫码登录」扫一次"))
+                self._ui(0, lambda: self._log("还没扫码登录：先点「扫码登录」扫一次"))
                 return
             try:
                 ok, why = sender.check_alive()
             except Exception as e:
                 ok, why = True, f"检查超时，按已登录处理（{e!r}）"
-            self.root.after(0, lambda: apply(ok, why))
+            self._ui(0, lambda: apply(ok, why))
 
         self._run_async(job)
 
@@ -618,8 +656,33 @@ class App:
                     txt.see("end")
                 except Exception:
                     pass
-            self.root.after(0, _add)
+            self._ui(0, _add)
         return win, log
+
+    def _ui(self, delay, fn):
+        """跨线程改界面：主循环还没起来时先排队，别让线程直接抛 RuntimeError 崩掉"""
+        try:
+            self.root.after(delay, fn)
+        except Exception:
+            try:
+                self._pending_ui.append(fn)
+            except Exception:
+                pass
+
+    def _pump_ui(self):
+        try:
+            while self._pending_ui:
+                fn = self._pending_ui.pop(0)
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            self.root.after(80, self._pump_ui)
+        except Exception:
+            pass
 
     def _run_async(self, job, done=None):
         def wrapper():
@@ -629,16 +692,16 @@ class App:
                 _m = str(e)
                 if "Executable doesn't exist" in _m or "playwright" in _m.lower():
                     self._log("缺少浏览器内核：把整个分享包重新解压一份，别只拷 exe")
-                    self.root.after(0, lambda: messagebox.showerror(
+                    self._ui(0, lambda: messagebox.showerror(
                         "缺浏览器内核",
                         "程序自带的浏览器内核不在了（常见：只拷了 exe、或被杀毒软件删了文件）。\n\n"
                         "解决：把「抖音续火花-分享包.zip」整个重新解压，直接从文件夹里运行。"))
                 else:
                     self._log(f"出错：{e}")
             finally:
-                self.root.after(0, lambda: setattr(self, "busy", False))
+                self._ui(0, lambda: setattr(self, "busy", False))
                 if done:
-                    self.root.after(0, done)
+                    self._ui(0, done)
         self.busy = True
         threading.Thread(target=wrapper, daemon=True).start()
 
@@ -792,7 +855,7 @@ class App:
 
         def job():
             ok = sender.login(on_log=self._log)
-            self.root.after(0, lambda: self.lbl_status.config(
+            self._ui(0, lambda: self.lbl_status.config(
                 text="状态：已登录" if ok else "状态：未登录",
                 foreground="#1e8449" if ok else "#c0392b"))
             if ok:
@@ -819,25 +882,25 @@ class App:
             _m = str(msg).replace("\n", " ").strip()
             if not _m:
                 return
-            self.root.after(0, lambda: self._safe_status("状态：正在读取… " + _m[-46:], "#b9770e"))
+            self._ui(0, lambda: self._safe_status("状态：正在读取… " + _m[-46:], "#b9770e"))
 
         def job():
             try:
                 rows = sender.fetch_conversations(on_log=_step)
                 self.all_convs = rows
                 _dt = max(1, int(round(time.time() - _t0)))
-                self.root.after(0, self._fill_all)
-                self.root.after(0, lambda: self._safe_status(
+                self._ui(0, self._fill_all)
+                self._ui(0, lambda: self._safe_status(
                     "状态：已登录 · 会话 %d 个（用时 %d 秒）" % (len(rows), _dt), "#1e8449"))
-                self.root.after(0, lambda: self._log(
+                self._ui(0, lambda: self._log(
                     "✅ 会话列表读取完成：%d 个，用时 %d 秒" % (len(rows), _dt), tone="ok"))
             except Exception as e:
                 sender.runlog("refresh FAIL %r" % (e,))
-                self.root.after(0, lambda: self._safe_status("状态：读取失败，看日志", "#c0392b"))
-                self.root.after(0, lambda: self._log("读取失败：%s" % (str(e)[:70],), tone="err"))
+                self._ui(0, lambda: self._safe_status("状态：读取失败，看日志", "#c0392b"))
+                self._ui(0, lambda: self._log("读取失败：%s" % (str(e)[:70],), tone="err"))
             finally:
                 sender.release_lock()
-                self.root.after(0, lambda: self.btn_refresh.config(
+                self._ui(0, lambda: self.btn_refresh.config(
                     text="刷新会话列表", state="normal"))
         self._run_async(job)
 
@@ -866,6 +929,40 @@ class App:
         if self.all_convs:
             self._fill_all()
         self._log(f"移除 {len(picks)} 个，名单共 {len(self.cfg['targets'])} 个")
+
+    def _refresh_msg_hint(self):
+        """主界面那句提示：池子里有几条、当前按哪种方式发"""
+        try:
+            pool = [str(x).strip() for x in (self.cfg.get("msg_pool") or []) if str(x).strip()]
+            mode = ("按时段" if self.cfg.get("msg_hourly")
+                    else ("文案池随机" if self.cfg.get("msg_pool_on") else "同一句"))
+            if mode == "同一句":
+                txt = "所有人同一句 · 池里 %d 句" % len(pool)
+            else:
+                txt = "%s · 池里 %d 句" % (mode, len(pool))
+            if getattr(self, "lbl_msg_hint", None) is not None:
+                self.lbl_msg_hint.config(text=txt)
+        except Exception:
+            pass
+
+    def save_msg(self):
+        """保存主界面这句：既当默认文案，也追加进随机文案池（去重）"""
+        msg = str(self.var_msg.get() or "").strip()
+        if not msg:
+            self._log("文案是空的，没保存")
+            return
+        self.cfg["message"] = msg
+        pool = [str(x).strip() for x in (self.cfg.get("msg_pool") or []) if str(x).strip()]
+        if msg in pool:
+            self._log("已保存（池子里本来就有这句，没重复加）")
+        else:
+            pool.append(msg)
+            if len(pool) > 300:
+                pool = pool[-300:]
+            self.cfg["msg_pool"] = pool
+            self._log("已保存：默认文案 + 文案池第 %d 句「%s」" % (len(pool), msg[:20]))
+        self.save_all(quiet=True)
+        self._refresh_msg_hint()
 
     def save_all(self, quiet=False):
         # GUI 的 self.cfg 是启动时的快照；后台 daemon 一直在往 config.json 写运行态
@@ -1200,6 +1297,176 @@ class App:
         "看门狗和后台都是「发过就跳过」，不会重复打扰对方。",
     ]
 
+    def _apply_src(self):
+        """三选一：只让当前选中的那块可编辑，另外两块置灰"""
+        try:
+            mode = self._v_src.get()
+        except Exception:
+            return
+        on_pool = (mode == "pool")
+        on_hour = (mode == "hourly")
+        try:
+            self._pool_txt.config(state="normal" if on_pool else "disabled")
+        except Exception:
+            pass
+        try:
+            self._hour_txt.config(state="normal" if on_hour else "disabled")
+        except Exception:
+            pass
+        for w, on in ((self.btn_gen, on_pool), (self._e_gen, on_pool),
+                      (self.btn_hour_rand, on_hour), (self.btn_hour_reset, on_hour),
+                      (self.btn_hour_try, on_hour)):
+            try:
+                w.config(state="normal" if on else "disabled")
+            except Exception:
+                pass
+        try:
+            self._e_gen.config(state="readonly" if on_pool else "disabled")
+        except Exception:
+            pass
+        try:
+            self.cb_hour.config(state="readonly" if on_hour else "disabled")
+        except Exception:
+            pass
+
+    def _gen_msg(self):
+        """随机拼一条文案放到只读框里，想用再点「存进文案池」"""
+        try:
+            m = sender.random_message()
+        except Exception as e:
+            self._log("生成文案失败：%r" % (e,), "err")
+            return
+        self.var_gen.set(m)
+        self.btn_pool_add.config(state="normal")
+
+    def _hour_text(self):
+        """告诉用户现在属于哪一段，以及那一段有多少句"""
+        try:
+            k = sender._hour_key()
+            span = {"早": "05–08", "上午": "08–11", "午": "11–14",
+                    "下午": "14–18", "晚": "18–23", "深夜": "23–05"}[k]
+            n = len(sender.MSG_BY_HOUR[k])
+            return "现在 %s · %s（%s 点），这一段有 %d 句" % (
+                time.strftime("%H:%M"), k, span, n)
+        except Exception:
+            return "现在 %s" % time.strftime("%H:%M")
+
+    def _gen_hourly(self):
+        """按当前时段抽一句（分时段专用，和随机文案互不影响）"""
+        try:
+            m = sender.hourly_message()
+        except Exception as e:
+            self._log("生成失败：%r" % (e,), "err")
+            return
+        self.var_gen2.set(m)
+        self.btn_pool_add2.config(state="normal")
+
+    def _hour_lines(self):
+        """读当前那个 Text 里的每一行"""
+        return [x.strip() for x in
+                self._hour_txt.get("1.0", "end").splitlines() if x.strip()]
+
+    def _hour_flush(self):
+        """把 Text 里改过的内容收回内存（切段、保存前都要先调）"""
+        if getattr(self, "_hour_txt", None) is None:
+            return
+        self._hour_data[self._hour_cur] = self._hour_lines()
+
+    def _hour_load(self, key):
+        self._hour_cur = key
+        if getattr(self, "_hour_txt", None) is None:
+            return
+        # 置灰状态下不能写，先临时解锁
+        try:
+            self._hour_txt.config(state="normal")
+        except Exception:
+            pass
+        self._hour_txt.delete("1.0", "end")
+        self._hour_txt.insert("1.0", "\n".join(self._hour_data.get(key) or []))
+        try:
+            self._apply_src()
+        except Exception:
+            pass
+        _span = {"早": "05–08", "上午": "08–11", "午": "11–14",
+                 "下午": "14–18", "晚": "18–23", "深夜": "23–05"}.get(key, "")
+        _now = (key == sender._hour_key())
+        self.lbl_hour.config(text="「%s」%s 点 · %d 句 · %s" % (
+            key, _span, len(self._hour_data.get(key) or []),
+            "现在 %s 就是这段" % time.strftime("%H:%M") if _now else
+            "现在 %s 属「%s」" % (time.strftime("%H:%M"), sender._hour_key())))
+
+    def _hour_switch(self, _e=None):
+        self._hour_flush()
+        self._hour_load(self.var_hour.get())
+
+    def _hour_try(self):
+        """按当前钟点抽一句，先给用户看看大概会发什么"""
+        try:
+            self._hour_flush()
+            msg = sender.hourly_message(cfg=self.cfg)
+        except Exception as e:
+            try:
+                self.lbl_try.config(text="抽不出来：%r" % (e,), foreground="#c0392b")
+            except Exception:
+                pass
+            return
+        try:
+            self.lbl_try.config(text="到点大致会发：%s" % msg, foreground="#0e9f6e")
+        except Exception:
+            pass
+
+    def _hour_add_random(self):
+        """从内置库抽一句加进当前时段（已经有的就再抽，最多试 12 次）"""
+        k = self._hour_cur
+        cur = self._hour_lines()
+        pick = None
+        for _ in range(12):
+            cand = sender.random.choice(sender.MSG_BY_HOUR[k])
+            if cand not in cur:
+                pick = cand
+                break
+        if pick is None:
+            pick = sender.random.choice(sender.MSG_BY_HOUR[k])
+        if cur:
+            self._hour_txt.insert("end", "\n" + pick)
+        else:
+            self._hour_txt.insert("1.0", pick)
+        self._hour_txt.see("end")
+        self._hour_flush()
+        self._hour_load(k)
+
+    def _hour_reset(self):
+        """把当前时段恢复成内置的 12 句"""
+        k = self._hour_cur
+        self._hour_data[k] = list(sender.MSG_BY_HOUR[k])
+        self._hour_load(k)
+
+    def _pool_add(self, var=None, btn=None):
+        """把生成的那条追加进文案池（去重），真正落盘还得点「保存」"""
+        var = var if var is not None else self.var_gen
+        btn = btn if btn is not None else self.btn_pool_add
+        m = (var.get() or "").strip()
+        if not m:
+            return
+        txt = getattr(self, "_pool_txt", None)
+        if txt is None:
+            return
+        cur = txt.get("1.0", "end").strip()
+        lines = [x.strip() for x in cur.splitlines() if x.strip()]
+        if m in lines:
+            self._log("「%s」已经在池子里了" % m, "warn")
+            var.set("")
+            btn.config(state="disabled")
+            return
+        if cur:
+            txt.insert("end", "\n" + m)
+        else:
+            txt.insert("1.0", m)
+        txt.see("end")
+        var.set("")
+        btn.config(state="disabled")
+        self._log("已加进文案池（共 %d 条）。记得点右下角「保存」才生效。" % (len(lines) + 1), "ok")
+
     def _settings_size(self):
         """按当前 DPI/字体量出设置窗口该多大，保证每个字都露得出来"""
         import tkinter.font as tkfont
@@ -1214,7 +1481,13 @@ class App:
         except Exception:
             longest = 560
         w = int(min(1040, max(760, longest + 190)))
-        return w, 660
+        # 高度跟着屏幕走：1080p 上给 700，2K/4K 上最多 820，别超出屏幕
+        try:
+            _sh = self.root.winfo_screenheight()
+        except Exception:
+            _sh = 1000
+        h = int(min(820, max(660, _sh * 0.68)))
+        return w, h
 
     def _check_row(self, parent, text, var, wrap, on_change=None):
         """复选框 + 会自动换行的文字
@@ -1249,8 +1522,15 @@ class App:
         # 先按宽度量个初值，真正尺寸等内容摆完再按「最高的那一页」定
         try:
             self.root.update_idletasks()
-            _x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - _W) // 2)
-            _y = self.root.winfo_rooty() + 20
+            # 位置一律相对主窗口算：主窗口自己一定在屏内，设置窗比主窗口小，
+            # 钳在主窗口范围里就一定不会被推到屏幕外（150% 缩放下坐标是逻辑像素，
+            # 直接和 winfo_screenwidth 混算会算错，之前就因此把按钮挤出了屏幕）
+            _rx, _ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+            _rw, _rh = self.root.winfo_width(), self.root.winfo_height()
+            _x = _rx + max(0, (_rw - _W) // 2)
+            _y = _ry + 20
+            _x = max(_rx, min(_x, _rx + _rw - _W - 10))
+            _y = max(_ry, min(_y, _ry + _rh - 240))
             win.geometry("+%d+%d" % (_x, _y))
         except Exception:
             pass
@@ -1351,22 +1631,103 @@ class App:
         # ---------------- 文案 ----------------
         t2 = ttk.Frame(nb, padding=16)
         nb.add(t2, text="  文案  ")
-        ttk.Label(t2, text="默认文案", font=FONT).pack(anchor="w")
-        ttk.Entry(t2, textvariable=self.var_msg, font=("Microsoft YaHei UI", 11)).pack(
-            fill="x", pady=(4, 12))
 
-        v_pool_on = tk.BooleanVar(value=bool(cfg.get("msg_pool_on", False)))
-        self._check_row(t2, "从下面的文案池里随机挑一条发（防止天天一模一样）",
-                        v_pool_on, wrap).pack(anchor="w", fill="x", pady=(0, 6))
-        ttk.Label(t2, text="文案池（一行一条，空行忽略）", font=FONT_S,
-                  foreground="#666").pack(anchor="w")
-        txt = tk.Text(t2, height=8, wrap="word", font=FONT, undo=True)
-        txt.pack(fill="both", expand=True, pady=(4, 0))
-        pool = cfg.get("msg_pool") or []
-        txt.insert("1.0", "\n".join(str(x) for x in pool))
-        ttk.Label(t2, text="提示：勾了随机但文案池是空的，就会用上面的默认文案。",
+        # ---- 三选一：默认文案 / 文案池随机 / 按时段自动挑 ----
+        _mode0 = "hourly" if cfg.get("msg_hourly") else (
+            "pool" if cfg.get("msg_pool_on") else "fixed")
+        self._v_src = tk.StringVar(value=_mode0)
+
+        ttk.Label(t2, text="文案从哪儿来（三选一）", font=FONT).pack(anchor="w")
+        rbox = ttk.Frame(t2)
+        rbox.pack(fill="x", pady=(4, 8))
+
+        f_fixed = ttk.Frame(rbox)
+        f_fixed.pack(fill="x", pady=(0, 6))
+        ttk.Radiobutton(f_fixed, text="用默认文案", variable=self._v_src,
+                        value="fixed", command=self._apply_src).pack(side="left")
+        ttk.Entry(f_fixed, textvariable=self.var_msg,
+                  font=("Microsoft YaHei UI", 11)).pack(
+            side="left", fill="x", expand=True, padx=(10, 0))
+
+        ttk.Radiobutton(rbox, text="从文案池里随机挑一条发（池子在下面）",
+                        variable=self._v_src, value="pool",
+                        command=self._apply_src).pack(anchor="w", pady=(0, 4))
+        ttk.Radiobutton(rbox, text="按时段自动挑（到点按当时钟点，从对应那一段里选一句）",
+                        variable=self._v_src, value="hourly",
+                        command=self._apply_src).pack(anchor="w")
+
+        # ---- 文案池 ----
+        ttk.Separator(t2, orient="horizontal").pack(fill="x", pady=(12, 8))
+        ttk.Label(t2, text="文案池（一行一条，空行忽略）", font=FONT).pack(anchor="w")
+        f_gen = ttk.Frame(t2)
+        f_gen.pack(fill="x", pady=(4, 6))
+        self.btn_gen = ttk.Button(f_gen, text="随机生成一条", width=13,
+                                  command=self._gen_msg)
+        self.btn_gen.pack(side="left")
+        self.var_gen = tk.StringVar(value="")
+        self._e_gen = ttk.Entry(f_gen, textvariable=self.var_gen, font=FONT)
+        self._e_gen.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.btn_pool_add = ttk.Button(f_gen, text="存进文案池", width=12,
+                                       state="disabled",
+                                       command=lambda: self._pool_add(
+                                           self.var_gen, self.btn_pool_add))
+        self.btn_pool_add.pack(side="left")
+        self._e_gen.config(state="readonly")
+
+        self._pool_txt = tk.Text(t2, height=6, wrap="word", font=FONT, undo=True)
+        self._pool_txt.pack(fill="both", expand=True, pady=(2, 6))
+        _pool = cfg.get("msg_pool") or []
+        self._pool_txt.insert("1.0", "\n".join(str(x) for x in _pool))
+
+        # ---- 分时段 ----
+        ttk.Separator(t2, orient="horizontal").pack(fill="x", pady=(6, 8))
+        tsec = ttk.LabelFrame(t2, text=" 分时段文案（到点按钟点挑一句） ", padding=(10, 6))
+        tsec.pack(fill="both", expand=True, pady=(0, 2))
+        self._hour_data = {}
+        for _k in sender.HOUR_KEYS:
+            self._hour_data[_k] = list(sender.hour_pool(cfg, _k))
+        self._hour_cur = sender._hour_key()
+
+        f_hour = ttk.Frame(tsec)
+        f_hour.pack(fill="x", pady=(0, 4))
+        ttk.Label(f_hour, text="编辑时段：", font=FONT_S,
+                  foreground="#666").pack(side="left")
+        self.var_hour = tk.StringVar(value=self._hour_cur)
+        self.cb_hour = ttk.Combobox(f_hour, textvariable=self.var_hour, width=6,
+                                    state="readonly", values=sender.HOUR_KEYS)
+        self.cb_hour.pack(side="left")
+        self.cb_hour.bind("<<ComboboxSelected>>", self._hour_switch)
+        self.btn_hour_try = ttk.Button(f_hour, text="试发一句", width=9,
+                                       command=self._hour_try)
+        self.btn_hour_try.pack(side="right")
+        self.btn_hour_rand = ttk.Button(f_hour, text="随机加一条", width=11,
+                                        command=self._hour_add_random)
+        self.btn_hour_rand.pack(side="right", padx=(0, 6))
+        self.btn_hour_reset = ttk.Button(f_hour, text="恢复默认", width=9,
+                                         command=self._hour_reset)
+        self.btn_hour_reset.pack(side="right", padx=(0, 6))
+
+        self.lbl_hour = ttk.Label(tsec, text="", font=FONT_S, foreground="#2f6feb")
+        self.lbl_hour.pack(anchor="w", pady=(0, 4))
+
+        f_hb = ttk.Frame(tsec)
+        f_hb.pack(fill="both", expand=True)
+        self._hour_txt = tk.Text(f_hb, height=5, wrap="word", font=FONT, undo=True)
+        _hs = ttk.Scrollbar(f_hb, orient="vertical", command=self._hour_txt.yview)
+        self._hour_txt.configure(yscrollcommand=_hs.set)
+        self._hour_txt.pack(side="left", fill="both", expand=True)
+        _hs.pack(side="right", fill="y")
+
+        self.lbl_try = ttk.Label(tsec, text="", font=FONT_S, foreground="#0e9f6e",
+                                 wraplength=wrap, justify="left")
+        self.lbl_try.pack(anchor="w", pady=(4, 0))
+        self._hour_load(self._hour_cur)
+
+        ttk.Label(t2, text="只按选中的那一种发，另外两块只是备着；改完点「保存并关闭」。",
                   font=FONT_S, foreground="#888", wraplength=wrap,
                   justify="left").pack(anchor="w", pady=(6, 0))
+        self._apply_src()
+
 
         # ---------------- 稳定性 ----------------
         t3 = ttk.Frame(nb, padding=16)
@@ -1506,9 +1867,17 @@ class App:
                 new["verify_mode"] = "program"
             else:
                 new["verify_mode"] = "you"
-            lines = [ln.strip() for ln in txt.get("1.0", "end").splitlines() if ln.strip()]
+            lines = [ln.strip() for ln in self._pool_txt.get("1.0", "end").splitlines() if ln.strip()]
             new["msg_pool"] = lines
-            new["msg_pool_on"] = bool(v_pool_on.get()) and bool(lines)
+            new["msg_pool_on"] = (self._v_src.get() == "pool") and bool(lines)
+            try:
+                self._hour_flush()
+                new["msg_hourly"] = (self._v_src.get() == "hourly")
+                new["hour_msgs"] = {k: list(self._hour_data.get(k) or [])
+                                    for k in sender.HOUR_KEYS}
+            except Exception:
+                new["msg_hourly"] = False
+                new["hour_msgs"] = {}
             self.cfg = new
             self.var_skipman.set(bool(v_skip.get()))
             self.save_all(quiet=True)
@@ -1543,7 +1912,8 @@ class App:
                 str(v_gap_min.get()), str(v_gap_max.get()), str(v_retry.get()),
                 bool(v_shot.get()), bool(v_skip.get()),
                 bool(self._v_off.get()), bool(self._v_prog.get()), bool(self._v_you.get()),
-                txt.get("1.0", "end").strip(), bool(v_pool_on.get()),
+                self._pool_txt.get("1.0", "end").strip(),
+                self._v_src.get(),
                 bool(v_bg.get()), bool(v_wd.get()),
             )
 
@@ -1637,7 +2007,7 @@ class App:
 
     def _do_check_schedule(self):
         txt = sender.diagnose()
-        self.root.after(0, lambda: self._show_report("定时自查", txt))
+        self._ui(0, lambda: self._show_report("定时自查", txt))
 
     def _busy_dialog(self, title, action):
         """忙的时候别只说「在忙」：把谁占着、占多久、是不是残留锁写清楚，并给强制解锁"""
@@ -1692,7 +2062,7 @@ class App:
                     res = sender.check_program_today(names, on_log=_plog)
                 except Exception as e:
                     self._log("核对失败：%r" % (e,))
-                    self.root.after(0, lambda: setattr(self, "busy", False))
+                    self._ui(0, lambda: setattr(self, "busy", False))
                     return
                 said, miss, none, unk = [], [], [], []
                 for n in names:
@@ -1745,9 +2115,9 @@ class App:
 
                 _plog("")
                 _plog("✅ 核对完成，用时约 %d 秒" % int(len(names) * 1.6), "ok")
-                self.root.after(0, lambda: _win.title("✅ 已完成 · 查看今天程序是否留过言"))
+                self._ui(0, lambda: _win.title("✅ 已完成 · 查看今天程序是否留过言"))
                 self._log("核对完成：程序留过言 %d / 共 %d" % (len(said), len(names)), tone=tone)
-                self.root.after(0, lambda: setattr(self, "busy", False))
+                self._ui(0, lambda: setattr(self, "busy", False))
             finally:
                 sender.release_lock()
         self._run_async(job)
@@ -1791,6 +2161,10 @@ class App:
                 self._log("手动发送跳过：有任务在跑")
                 return
         self.btn_now.config(state="disabled")
+        try:
+            self.btn_now_top.config(state="disabled")
+        except Exception:
+            pass
         self._log(f"开始发送给 {len(targets)} 个对象…（过程在弹窗里）", tone="info")
         _win, _plog = self._progress(
             "正在续火花",
@@ -1825,13 +2199,17 @@ class App:
                 for _n in _bad:
                     _plog("   " + _n, "dim")
                 _plog("→ 这几个人看「设置 → 维护 → 看日志」里对应的报错", "info")
-            self.root.after(0, lambda: _win.title("✅ 已完成 · 正在续火花"))
+            self._ui(0, lambda: _win.title("✅ 已完成 · 正在续火花"))
             self._log("完成：成功 %d / %d" % (ok, len(res)),
                       tone=("ok" if ok == len(res) else ("warn" if ok else "err")))
 
         def _done():
             try:
                 self.btn_now.config(state="normal")
+            except Exception:
+                pass
+            try:
+                self.btn_now_top.config(state="normal")
             except Exception:
                 pass
         self._run_async(job, done=_done)
