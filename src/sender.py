@@ -89,6 +89,8 @@ DEFAULT_CONFIG = {
     "skip_after_manual": True,   # 点过「立即续一次」之后，当天定时/补跑不再发
     "verify_mode": "off",        # 到点前核对什么：off / program / you / both（后两项可叠加）
     "send_log": [],              # 每发送成功一条记一笔 {d,n,id,t,ts}，核对「程序是否留过言」靠它
+    "msg_hourly": False,   # 到点按当时钟点自动挑一句（勾上后不看文案池）
+    "hour_msgs": {},       # 每个时段的文案，空就用内置那套
     "save_shot": False,
     "gap_min": 1,          # 两个人之间最少隔几秒
     "gap_max": 2,          # 最多隔几秒
@@ -241,8 +243,8 @@ JS_CONV_ROWS = """
 
 # ---------------------------------------------------------------- 版本信息
 # 版本号与变更记录只有这一份，app.py 直接引用，避免两处不一致
-VERSION = "2.6.3"
-BUILD_DATE = "2026-12-11"
+VERSION = "2.7.2"
+BUILD_DATE = "2026-12-20"
 _BUILTIN_CHANGELOG = [
     ("2.6.3", "2026-12-11", "刷新会话列表不再为读不全的火花反复慢扫：101 个会话 22.5 秒 → 11 秒，读到的会话数不变"),
     ("2.6.2", "2026-12-11", "修发送后误判「输入框没清空」：抖音空输入框返回零宽空格，原判断恒为 False，每人白等 3 秒还会多按回车；CLI 补 --version"),
@@ -541,6 +543,16 @@ def lock_held(ttl_s=240):
         return False
 
 
+def _lock_mine():
+    """锁是不是本进程持有的（用于可重入：daemon 里 _do_scheduled 被 run_scheduled 包着时别重复抢）"""
+    try:
+        if not os.path.exists(LOCK_PATH):
+            return False
+        return int(open(LOCK_PATH, encoding="utf-8").read().split()[0]) == os.getpid()
+    except Exception:
+        return False
+
+
 def release_lock():
     _hb_stop()
     try:
@@ -549,8 +561,130 @@ def release_lock():
         pass
 
 
+MSG_HEAD = [
+    "大肥鱼路过", "路过", "冒个泡", "打个卡", "来啦", "今日份的", "悄悄路过",
+    "巡山路过", "探个头", "报个到", "闪现", "上线了", "打卡下班", "午休时间",
+    "摸鱼中", "路过一下", "打扰一下", "嗨", "嘿", "哟", "滴", "叮", "冒头",
+    "现身", "溜达过来", "串个门", "到访", "例行公事", "按时打卡", "如约而至",
+    "准时出现", "又来了", "查岗", "巡视", "探班", "凑个热闹", "刷个存在",
+    "露个脸", "来看看", "飘过", "蹲一下", "转一圈", "走一个", "晃一下",
+]
+MSG_MID = [
+    "续个火花", "续一下火花", "把火苗续上", "火花别灭", "保持点亮", "续个小火苗",
+    "火花续一续", "把火花接着点", "火苗续上", "点亮一下", "加个火", "续上续上",
+    "别让火灭了", "火花补一下", "续个火苗", "火花加把火", "火苗不灭", "保个火",
+    "续一下火", "火花续航", "火花电量补充", "给火花加柴", "火苗保温", "火花不断",
+    "把火续住", "火苗别熄", "续个火", "火光别暗",
+]
+MSG_TAIL = [
+    "～", "！", "。", "", "🔥", "✌️", "😄", "🙂", "✨", "😉", "~", "…", "哈", "呀",
+]
+MSG_WHOLE = [
+    "在吗，火花续一下", "今天的火花还没续", "火苗要灭了，续一下", "路过，顺便续个火花",
+    "火花不能断，来续一下", "续火花时间到", "打卡：火花续上", "今日火花已续",
+    "来续个火花，别断了", "火花还有一口气，续上", "特意来续火花", "例行续火花",
+    "顺便问一句，火花还在吗", "火苗快熄了，救一下", "一天一次，火花续上",
+    "续火花，走过路过不要错过", "火花续上了，安心了", "别忘了火花",
+    "火花：我还能抢救一下", "来，续个火花", "火花降温了，加点柴",
+    "日常续火花", "火花打卡", "今天也没让火花灭", "火花续一下，不打扰",
+    "续个火花，继续潜水", "火花值班中", "火花别熄灭，我来了",
+    "顺手续个火花", "火花在吗？我在", "来续火了", "火花补给", "火花：续",
+    "火花急救", "续火小分队", "火花保养", "火花续命", "今天也要亮着",
+    "火苗续上，溜了", "续完就跑", "火花续完，收工", "火花不断，友谊不散",
+    "又来续火了，别嫌烦", "火花有点凉，我给它加点温", "火花还在，人也在",
+    "续火花这事我熟",
+]
+# 按时段挑一句，比纯随机更像真人（同一个人不会天天早上说同一句）
+MSG_BY_HOUR = {
+    "早": [
+        "早上好，火花续一下", "早，火苗还在吧", "清晨打卡，火花续上",
+        "早安，顺便续个火花", "起床第一件事，续火花", "刚醒，先来续个火花",
+        "早起的鸟儿续火花", "刷牙前先把火花续了", "早上这口热气，给火花",
+        "天刚亮，火花先续上", "早饭还没吃，火花先续", "新的一天，从续火花开始",
+    ],
+    "上午": [
+        "上午好，火花续一下", "上午的功夫，火花补个亮", "开电脑第一件事，续火花",
+        "上午打卡，火苗续上", "忙里偷闲，续个火花", "上午过一半，火花还在吗",
+        "上午茶时间，续个火花", "上午风大，火花别灭", "上午溜达一圈，顺手续火花",
+        "上午的班，火花陪着", "上午冒个泡，火花续住", "上午也得看一眼火花",
+    ],
+    "午": [
+        "中午好，火花续一下", "午饭时间，顺手续个火花", "午休打卡，火苗续上",
+        "中午冒个泡，火花别灭", "吃完接着续火花", "午饭后一口水，续个火花",
+        "中午太阳好，火花也晒晒", "中午歇会儿，火花续上", "饭点了，火花先续",
+        "中午正好路过，续个火花", "午休前，把火花办了", "中午的困，火花的火",
+    ],
+    "下午": [
+        "下午好，火花续一下", "下午的班，火花也续上", "下午茶时间，续个火花",
+        "下午了，火花还亮着吗", "下午打卡，火苗补一下", "下午犯困，续个火花提神",
+        "下午三点的火花", "下午溜达，顺手续个火花", "下午的光，分给火花一点",
+        "下午过半，火花别断", "下午续火花，安静如常", "下午这杯茶，敬火花",
+    ],
+    "晚": [
+        "晚上好，火花续一下", "下班了，火花续上", "晚上打卡，火苗续住",
+        "晚饭后例行续火花", "天黑了，火花别灭", "晚上闲着，续个火花",
+        "晚上溜一圈，火花续上", "晚上这盏灯，给火花", "吃完饭想起火花",
+        "晚上好，火苗今天还行吧", "夜深之前，先把火花续了", "晚上续火花，一天收尾",
+    ],
+    "深夜": [
+        "这么晚还没睡，火花续一下", "深夜打卡，火花续上", "夜猫子来续火花了",
+        "半夜了，顺手续个火花", "睡不着，来续个火花", "零点前后，火花别断",
+        "深夜续火花，安静点", "这么晚还亮着，火花也是", "夜里路过，续个火花",
+        "深夜的火花，看着挺暖", "夜班续火花", "熬夜的人，火花也熬",
+    ],
+}
+
+
+def _hour_key(ts=None):
+    _h = time.localtime(ts).tm_hour
+    if 5 <= _h < 8:
+        return "早"
+    if 8 <= _h < 11:
+        return "上午"
+    if 11 <= _h < 14:
+        return "午"
+    if 14 <= _h < 18:
+        return "下午"
+    if 18 <= _h < 23:
+        return "晚"
+    return "深夜"
+
+
+def msg_variety():
+    """文案库能拼出多少种（界面上显示这个数，比说"很多"直观）"""
+    return (len(MSG_HEAD) * len(MSG_MID) * len(MSG_TAIL)
+            + len(MSG_WHOLE) + sum(len(v) for v in MSG_BY_HOUR.values()))
+
+
+def random_message(rng=None):
+    """随机文案：只从整句库和三段拼里出，跟钟点无关（分时段走 hourly_message）"""
+    r = rng or random
+    if r.random() < 0.6:
+        return r.choice(MSG_WHOLE)
+    # 分隔一律用逗号：空格拼出来像命令（「查岗 续个火」），逗号读着顺
+    return r.choice(MSG_HEAD) + "，" + r.choice(MSG_MID) + r.choice(MSG_TAIL)
+
+
+HOUR_KEYS = ["早", "上午", "午", "下午", "晚", "深夜"]
+
+
+def hour_pool(cfg, key):
+    """某个时段的文案池：优先用用户编辑过的，没配就用内置那 12 句"""
+    m = (cfg.get("hour_msgs") or {}).get(key) or []
+    m = [str(x).strip() for x in m if str(x).strip()]
+    return m or MSG_BY_HOUR.get(key) or []
+
+
+def hourly_message(ts=None, cfg=None, rng=None):
+    """分时段文案：按当前钟点从那一段里抽一句，和随机文案互不干扰"""
+    r = rng or random
+    return r.choice(hour_pool(cfg or {}, _hour_key(ts)))
+
+
 def pick_message(cfg):
-    """定时发送用哪句话：文案池开着就随机挑一条，否则用主文案"""
+    """定时发送用哪句话：分时段开关优先，其次文案池，最后主文案"""
+    if cfg.get("msg_hourly"):
+        return hourly_message(cfg=cfg)
     pool = [str(m).strip() for m in (cfg.get("msg_pool") or []) if str(m).strip()]
     if cfg.get("msg_pool_on") and pool:
         return random.choice(pool)
@@ -588,17 +722,38 @@ def _make_context(p, mode="hidden"):
     elif mode == "offscreen":
         args.append("--window-position=-2400,-2400")
     os.makedirs(PROFILE, exist_ok=True)
-    ctx = p.chromium.launch_persistent_context(
-        PROFILE,
-        channel="msedge",
-        headless=False,
-        args=args,
-        ignore_default_args=["--enable-automation"],
-        user_agent=UA,
-        locale="zh-CN",
-        viewport={"width": 1400, "height": 900},
-        accept_downloads=False,
-    )
+    # Edge 用 --user-data-dir 时同一个 profile 只能被一个实例占用，
+    # 上一个浏览器还没退干净就开新的，Chromium 会直接 exitCode=21 退出。
+    # 这不是死局：等一两秒就腾出来了，所以要重试，而不是一次失败就报错。
+    last_err = None
+    ctx = None
+    for _attempt in range(4):
+        try:
+            ctx = p.chromium.launch_persistent_context(
+                PROFILE,
+                channel="msedge",
+                headless=False,
+                args=args,
+                ignore_default_args=["--enable-automation"],
+                user_agent=UA,
+                locale="zh-CN",
+                viewport={"width": 1400, "height": 900},
+                accept_downloads=False,
+            )
+            break
+        except Exception as e:
+            last_err = e
+            _m = str(e)
+            if ("exitCode=21" in _m or "ProcessSingleton" in _m
+                    or "already in use" in _m or "Target page, context or browser has been closed" in _m):
+                runlog("context busy（第 %d 次），等 2 秒再开" % (_attempt + 1))
+                time.sleep(2)
+                continue
+            raise
+    if ctx is None:
+        raise RuntimeError("浏览器打不开：抖音的浏览器数据正被另一个窗口占着。"
+                           "先关掉正在运行的抖音续火花窗口（右下角托盘/任务管理器），等 3 秒再试。原始错误：%r"
+                           % (last_err,))
     _block_heavy(ctx)
     try:
         ctx.add_init_script("""
@@ -1222,6 +1377,9 @@ def check_alive(mode="hidden"):
                     pass
     except Exception as e:
         runlog("check_alive FAIL " + repr(e))
+        _m = str(e)
+        if "exitCode=21" in _m or "ProcessSingleton" in _m or "浏览器打不开" in _m:
+            return None, "浏览器被另一个窗口占着，这次没检测（不影响后台发送）"
         return False, "检测失败：%s" % e
 
 
@@ -1996,6 +2154,19 @@ def _pending_targets(cfg):
 
 
 def _do_scheduled(cfg):
+    _mine = _lock_mine()
+    if not _mine:
+        if not acquire_lock():
+            runlog("scheduled: 另一个任务在跑（发送或扫码），本轮跳过")
+            return 0
+    try:
+        return _do_scheduled_locked(cfg)
+    finally:
+        if not _mine:
+            release_lock()
+
+
+def _do_scheduled_locked(cfg):
     cfg = load_config()          # 抢到锁之后必须重读：别拿几秒前的旧 sent_today 再发一遍
     _all = cfg.get("targets") or []
     _done = set(cfg.get("sent_today") or []) if (cfg.get("sent_today_date") or "") == today_str() else set()
