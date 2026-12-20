@@ -1328,6 +1328,12 @@ class App:
             self.cb_hour.config(state="readonly" if on_hour else "disabled")
         except Exception:
             pass
+        try:
+            # 只有「池子/时段」才有得挑；单一默认文案时这一项没意义，置灰
+            self._spread_row._cb.state(
+                ["!disabled"] if (on_pool or on_hour) else ["disabled"])
+        except Exception:
+            pass
 
     def _gen_msg(self):
         """随机拼一条文案放到只读框里，想用再点「存进文案池」"""
@@ -1656,6 +1662,17 @@ class App:
                         variable=self._v_src, value="hourly",
                         command=self._apply_src).pack(anchor="w")
 
+        # ---- 同一句还是各挑一句 ----
+        self._v_spread = tk.BooleanVar(value=bool(cfg.get("msg_spread", True)))
+        self._spread_row = self._check_row(
+            t2, "每人各挑一句（不勾 = 名单里所有人发同一句）",
+            self._v_spread, wrap)
+        self._spread_row.pack(anchor="w", fill="x", pady=(10, 0))
+        try:
+            self._apply_src()          # 按当前三选一把置灰状态摆正
+        except Exception:
+            pass
+
         # ---- 文案池 ----
         ttk.Separator(t2, orient="horizontal").pack(fill="x", pady=(12, 8))
         ttk.Label(t2, text="文案池（一行一条，空行忽略）", font=FONT).pack(anchor="w")
@@ -1870,6 +1887,7 @@ class App:
             lines = [ln.strip() for ln in self._pool_txt.get("1.0", "end").splitlines() if ln.strip()]
             new["msg_pool"] = lines
             new["msg_pool_on"] = (self._v_src.get() == "pool") and bool(lines)
+            new["msg_spread"] = bool(self._v_spread.get())
             try:
                 self._hour_flush()
                 new["msg_hourly"] = (self._v_src.get() == "hourly")
@@ -1913,7 +1931,7 @@ class App:
                 bool(v_shot.get()), bool(v_skip.get()),
                 bool(self._v_off.get()), bool(self._v_prog.get()), bool(self._v_you.get()),
                 self._pool_txt.get("1.0", "end").strip(),
-                self._v_src.get(),
+                self._v_src.get(), bool(self._v_spread.get()),
                 bool(v_bg.get()), bool(v_wd.get()),
             )
 
@@ -2137,9 +2155,13 @@ class App:
             _src_note = "你刚在输入框改的这句（还没点保存，先按它发）"
         else:
             msg = sender.pick_message(self.cfg)
-            if self.cfg.get("msg_hourly") or self.cfg.get("msg_pool_on"):
+            _has_choice = self.cfg.get("msg_hourly") or self.cfg.get("msg_pool_on")
+            if _has_choice and self.cfg.get("msg_spread", True):
                 _picker = lambda: sender.pick_message(self.cfg)
                 _src_note = "按设置逐人挑：%s" % (
+                    "按时段" if self.cfg.get("msg_hourly") else "文案池随机")
+            elif _has_choice:
+                _src_note = "%s，但选了「所有人发同一句」" % (
                     "按时段" if self.cfg.get("msg_hourly") else "文案池随机")
             else:
                 _src_note = "默认文案"

@@ -89,6 +89,7 @@ DEFAULT_CONFIG = {
     "skip_after_manual": True,   # 点过「立即续一次」之后，当天定时/补跑不再发
     "verify_mode": "off",        # 到点前核对什么：off / program / you / both（后两项可叠加）
     "send_log": [],              # 每发送成功一条记一笔 {d,n,id,t,ts}，核对「程序是否留过言」靠它
+    "msg_spread": True,    # 每人各挑一句（False = 名单里所有人发同一句）
     "msg_hourly": False,   # 到点按当时钟点自动挑一句（勾上后不看文案池）
     "hour_msgs": {},       # 每个时段的文案，空就用内置那套
     "save_shot": False,
@@ -243,7 +244,7 @@ JS_CONV_ROWS = """
 
 # ---------------------------------------------------------------- 版本信息
 # 版本号与变更记录只有这一份，app.py 直接引用，避免两处不一致
-VERSION = "2.7.3"
+VERSION = "2.7.4"
 BUILD_DATE = "2026-12-20"
 _BUILTIN_CHANGELOG = [
     ("2.6.3", "2026-12-11", "刷新会话列表不再为读不全的火花反复慢扫：101 个会话 22.5 秒 → 11 秒，读到的会话数不变"),
@@ -2198,7 +2199,7 @@ def _do_scheduled_locked(cfg):
         return 0
     msg = pick_message(cfg)
     _pick = None
-    if cfg.get("msg_hourly") or cfg.get("msg_pool_on"):
+    if (cfg.get("msg_hourly") or cfg.get("msg_pool_on")) and cfg.get("msg_spread", True):
         _pick = lambda: pick_message(cfg)
     # 把「为什么只发这几个人」写清楚：今天已发 26、本轮只补 1 —— 否则用户会以为程序卡住了
     runlog("scheduled 本次文案：" + msg[:40]
@@ -2273,8 +2274,9 @@ def _cli():
         return 0
     if "--now" in argv:
         cfg = load_config()
-        _p = (lambda: pick_message(cfg)) if (cfg.get("msg_hourly")
-                                            or cfg.get("msg_pool_on")) else None
+        _p = (lambda: pick_message(cfg)) if ((cfg.get("msg_hourly")
+                                              or cfg.get("msg_pool_on"))
+                                             and cfg.get("msg_spread", True)) else None
         res = send_batch(cfg.get("targets", []), pick_message(cfg),
                          cfg, on_log=lambda m: runlog("[now] " + m),
                          msg_picker=_p)
